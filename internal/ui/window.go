@@ -6,90 +6,87 @@ import (
 	"policy-checker/internal/scanner"
 	"strconv"
 	"strings"
+	"time"
 
-	// "fyne.io/fyne"
-	// "fyne.io/fyne/container"
-	// "fyne.io/fyne/dialog"
-	// "fyne.io/fyne/v2/widget"
 	"fyne.io/fyne/v2"
 	"fyne.io/fyne/v2/container"
 	"fyne.io/fyne/v2/dialog"
 	"fyne.io/fyne/v2/widget"
-	// "policy-parser/internal/models"  // Проверь, что имя модуля совпадает с первой строкой в твоем go.mod
-	// "policy-parser/internal/scanner" // Проверь, что имя модуля совпадает с первой строкой в твоем go.mod
 )
 
 // BuildMainWindow собирает все элементы графического интерфейса и связывает их с логикой сканера.
 func BuildMainWindow(myApp fyne.App) fyne.Window {
-	// Создаем главное окно приложения с заголовком и стартовым размером
 	win := myApp.NewWindow("Контроль продления полисов")
 	win.Resize(fyne.NewSize(900, 620))
 
-	// Переменные состояния UI: выбранная папка и текущий список найденных полисов
+	// Переменные состояния UI: выбранная папка и текущий список найденных полисов.
+	// records читается/пишется только внутри fyne.Do (главный поток) — гонок с таблицей нет.
 	var selectedDir string
 	var records []models.PolicyRecord
+	var selectedRow = -1 // выделенная строка таблицы (индекс в records), -1 = ничего
+	var copyNameBtn *widget.Button
 
-	// Метка для отображения выбранного пути
 	dirLabel := widget.NewLabel("Директория не выбрана")
 	dirLabel.TextStyle = fyne.TextStyle{Italic: true}
 
-	// Кнопка открытия системного окна выбора папки
 	selectDirBtn := widget.NewButton("1. Выбрать корневую папку...", func() {
 		dialog.ShowFolderOpen(func(uri fyne.ListableURI, err error) {
 			if err != nil || uri == nil {
 				return
 			}
-			// Сохраняем путь (например, "D:\Документы\Клиенты") и обновляем текст на экране
 			selectedDir = uri.Path()
 			dirLabel.SetText(selectedDir)
 			dirLabel.TextStyle = fyne.TextStyle{Bold: true}
 		}, win)
 	})
 
-	// Поле для ввода имени целевой вложенной папки (например, "2026")
 	subfolderEntry := widget.NewEntry()
 	subfolderEntry.SetPlaceHolder("Например: 2026 (оставьте пустым, чтобы проверить все папки)")
 
-	// Первый селект: выбор числа от 1 до 10
 	countSelect := widget.NewSelect([]string{
 		"1", "2", "3", "4", "5", "6", "7", "8", "9", "10",
 	}, nil)
-	countSelect.SetSelected("3") // По умолчанию ставим "3"
+	countSelect.SetSelected("3")
 
-	// Второй селект: выбор единицы измерения (день, неделя, месяц)
 	unitSelect := widget.NewSelect([]string{
 		"день / дней",
 		"неделя / недель",
 		"месяц / месяцев",
 	}, nil)
-	unitSelect.SetSelected("неделя / недель") // В связке с "3" по умолчанию получится "3 недели"
+	unitSelect.SetSelected("неделя / недель")
 
-	// Объединяем два селекта в одну горизонтальную группу
 	periodControls := container.NewHBox(countSelect, unitSelect)
 
-	// Строка статуса внизу панели управления
+	// Сколько файлов разбирать параллельно: ограниченный пул горутин = ограниченная память
+	workersSelect := widget.NewSelect([]string{"1", "2", "4", "8", "16"}, nil)
+	workersSelect.SetSelected("4")
+
+	// Режим поиска: по умолчанию показываем и истекающие, и просроченные
+	// (просроченный полис = продлевать прямо сейчас, прятать его нельзя)
+	modeSelect := widget.NewSelect([]string{
+		"истекающие + просроченные",
+		"только истекающие в период",
+		"все полисы ОСАГО",
+	}, nil)
+	modeSelect.SetSelected("истекающие + просроченные")
+
 	statusLabel := widget.NewLabel("Выберите корневую папку и нажмите «Запустить проверку»")
 
-	// Создаем интерактивную таблицу для вывода клиентов и дат
 	table := widget.NewTable(
-		// Функция 1: сообщает таблице, сколько сейчас строк и колонок
 		func() (int, int) {
-			return len(records) + 1, 4 // +1 строка под шапку таблицы, 4 колонки
+			return len(records) + 1, 4
 		},
-		// Функция 2: создает шаблонный виджет для каждой ячейки
 		func() fyne.CanvasObject {
 			return widget.NewLabel("Шаблон")
 		},
-		// Функция 3: заполняет конкретную ячейку данными по её координатам (Row, Col)
 		func(id widget.TableCellID, cell fyne.CanvasObject) {
 			label := cell.(*widget.Label)
 
-			// Нулевая строка — это заголовки столбцов
 			if id.Row == 0 {
 				label.TextStyle = fyne.TextStyle{Bold: true}
 				switch id.Col {
 				case 0:
-					label.SetText("ФИО клиента (из PDF)")
+					label.SetText("ФИО из полиса (все)")
 				case 1:
 					label.SetText("Дата окончания")
 				case 2:
@@ -100,56 +97,89 @@ func BuildMainWindow(myApp fyne.App) fyne.Window {
 				return
 			}
 
-			// Остальные строки — данные из слайса records (индекс смещен на -1 из-за шапки)
 			label.TextStyle = fyne.TextStyle{Bold: false}
 			rec := records[id.Row-1]
 
 			switch id.Col {
 			case 0:
-				label.SetText(rec.ClientName)
+				names := rec.ClientName
+				if len(rec.ClientNames) > 0 {
+					names = strings.Join(rec.ClientNames, "; ")
+				}
+				label.SetText(names)
 			case 1:
 				label.SetText(rec.ExpiryDate.Format("02.01.2006"))
 			case 2:
-				label.SetText(fmt.Sprintf("%d дн.", rec.DaysLeft))
+				if rec.DaysLeft < 0 {
+					label.SetText(fmt.Sprintf("просрочен %d дн.", -rec.DaysLeft))
+				} else {
+					label.SetText(fmt.Sprintf("%d дн.", rec.DaysLeft))
+				}
 			case 3:
 				label.SetText(fmt.Sprintf("%s / %s", rec.FolderPath, rec.FileName))
 			}
 		},
 	)
 
-	// Задаем комфортную ширину для каждой колонки таблицы
-	table.SetColumnWidth(0, 270) // ФИО клиента
-	table.SetColumnWidth(1, 130) // Дата окончания
-	table.SetColumnWidth(2, 120) // Осталось дней
-	table.SetColumnWidth(3, 330) // Путь и имя файла
+	// Выделение строки запоминается для кнопки «Скопировать имя файла»
+	table.OnSelected = func(id widget.TableCellID) {
+		if id.Row == 0 {
+			return // шапка не выделяется
+		}
+		selectedRow = id.Row - 1
+		if copyNameBtn != nil {
+			copyNameBtn.Enable()
+		}
+	}
 
-	// Кнопка копирования всего найденного списка в системный буфер обмена
+	table.SetColumnWidth(0, 320) // ФИО (может быть несколько)
+	table.SetColumnWidth(1, 130)
+	table.SetColumnWidth(2, 120)
+	table.SetColumnWidth(3, 330)
+
 	copyBtn := widget.NewButton("Скопировать список", func() {
 		if len(records) == 0 {
 			dialog.ShowInformation("Пусто", "Список пуст — нечего копировать.", win)
 			return
 		}
 
-		// Формируем читаемый текстовый список построчно
 		var sb strings.Builder
 		sb.WriteString("Список полисов к продлению:\n")
 		for i, r := range records {
-			sb.WriteString(fmt.Sprintf("%d. %s — истекает %s (осталось %d дн.) | Файл: %s\n",
+			names := r.ClientName
+			if len(r.ClientNames) > 0 {
+				names = strings.Join(r.ClientNames, "; ")
+			}
+			days := fmt.Sprintf("осталось %d дн.", r.DaysLeft)
+			if r.DaysLeft < 0 {
+				days = fmt.Sprintf("просрочен %d дн.", -r.DaysLeft)
+			}
+			sb.WriteString(fmt.Sprintf("%d. %s — истекает %s (%s)\n   Файл: %s\n",
 				i+1,
-				r.ClientName,
+				names,
 				r.ExpiryDate.Format("02.01.2006"),
-				r.DaysLeft,
-				r.FileName,
+				days,
+				r.FullPath,
 			))
 		}
 
-		// Записываем текст в буфер обмена ОС (Windows/Linux)
 		win.Clipboard().SetContent(sb.String())
 		statusLabel.SetText(fmt.Sprintf("Скопировано записей в буфер обмена: %d", len(records)))
 	})
-	copyBtn.Disable() // Пока данных нет, кнопка неактивна
+	copyBtn.Disable()
 
-	// Главная кнопка запуска сканирования
+	// Копирует имя файла выделенной строки (одиночный клик по строке выделяет её)
+	copyNameBtn = widget.NewButton("Скопировать имя файла", func() {
+		if selectedRow < 0 || selectedRow >= len(records) {
+			dialog.ShowInformation("Не выделено", "Кликните по строке в таблице, чтобы выделить полис.", win)
+			return
+		}
+		name := records[selectedRow].FileName
+		win.Clipboard().SetContent(name)
+		statusLabel.SetText("Скопировано имя файла: " + name)
+	})
+	copyNameBtn.Disable()
+
 	var scanBtn *widget.Button
 	scanBtn = widget.NewButton("2. Запустить проверку", func() {
 		if selectedDir == "" {
@@ -157,48 +187,70 @@ func BuildMainWindow(myApp fyne.App) fyne.Window {
 			return
 		}
 
-		// Переводим выбранные число и единицу измерения в месяцы и дни
 		months, days := calculateLookahead(countSelect.Selected, unitSelect.Selected)
+		workers, err := strconv.Atoi(workersSelect.Selected)
+		if err != nil || workers < 1 {
+			workers = 4
+		}
 
-		// Собираем конфигурацию для сканера
 		cfg := models.ScanConfig{
 			RootDir:         selectedDir,
 			TargetSubfolder: subfolderEntry.Text,
 			LookaheadMonths: months,
 			LookaheadDays:   days,
+			Workers:         workers,
+		}
+		switch modeSelect.Selected {
+		case "все полисы ОСАГО":
+			cfg.AllPolicies = true
+		case "только истекающие в период":
+			// IncludeExpired=false: просроченные скрыты
+		default:
+			cfg.IncludeExpired = true
 		}
 
-		// Блокируем кнопку на время работы, чтобы не запустить два сканирования одновременно
 		scanBtn.Disable()
 		copyBtn.Disable()
 		statusLabel.SetText("Идет сканирование PDF-файлов, подождите...")
 
-		// Запускаем тяжелый обход файлов в отдельной горутине, чтобы окно не зависло
-		go func() {
-			foundRecords, err := scanner.ScanPolicies(cfg)
-
-			// После завершения работы сканера возвращаем кнопку в активное состояние
-			scanBtn.Enable()
-
-			if err != nil {
-				statusLabel.SetText("Ошибка сканирования: " + err.Error())
+		// Прогресс: коллбек зовётся из горутины-сборщика сканера; сам ограничиваем частоту
+		// и обновляем метку только через fyne.Do (главный поток Fyne).
+		var lastProgress time.Time
+		progress := func(done, total int) {
+			if time.Since(lastProgress) < 150*time.Millisecond {
 				return
 			}
+			lastProgress = time.Now()
+			fyne.Do(func() {
+				statusLabel.SetText(fmt.Sprintf("Сканирование: %d из %d файлов...", done, total))
+			})
+		}
 
-			// Обновляем данные и перерисовываем таблицу
-			records = foundRecords
-			table.Refresh()
+		// Тяжелый обход — в отдельной горутине, окно не зависает
+		go func() {
+			foundRecords, err := scanner.ScanPoliciesWithProgress(cfg, progress)
 
-			if len(records) > 0 {
-				copyBtn.Enable()
-				statusLabel.SetText(fmt.Sprintf("Готово! Найдено полисов к продлению: %d", len(records)))
-			} else {
-				statusLabel.SetText("Готово! Полисов, истекающих в выбранный период, не найдено.")
-			}
+			// Все обращения к виджетам и к records — только в главном потоке через fyne.Do
+			fyne.Do(func() {
+				scanBtn.Enable()
+				if err != nil {
+					statusLabel.SetText("Ошибка сканирования: " + err.Error())
+					return
+				}
+				records = foundRecords
+				selectedRow = -1
+				copyNameBtn.Disable()
+				table.Refresh()
+				if len(records) > 0 {
+					copyBtn.Enable()
+					statusLabel.SetText(fmt.Sprintf("Готово! Найдено полисов к продлению: %d", len(records)))
+				} else {
+					statusLabel.SetText("Готово! Полисов, истекающих в выбранный период, не найдено.")
+				}
+			})
 		}()
 	})
 
-	// Компонуем верхнюю панель управления с помощью вертикальных и горизонтальных контейнеров
 	topControls := container.NewVBox(
 		container.NewHBox(selectDirBtn, dirLabel),
 		widget.NewSeparator(),
@@ -212,12 +264,17 @@ func BuildMainWindow(myApp fyne.App) fyne.Window {
 				periodControls,
 			),
 		),
-		container.NewHBox(scanBtn, copyBtn),
+		container.NewHBox(
+			widget.NewLabel("Параллельно файлов:"),
+			workersSelect,
+			widget.NewLabel("Режим:"),
+			modeSelect,
+		),
+		container.NewHBox(scanBtn, copyBtn, copyNameBtn),
 		statusLabel,
 		widget.NewSeparator(),
 	)
 
-	// NewBorder размещает topControls сверху, а table растягивает на всё оставшееся пространство окна
 	content := container.NewBorder(topControls, nil, nil, nil, table)
 	win.SetContent(content)
 
@@ -226,7 +283,6 @@ func BuildMainWindow(myApp fyne.App) fyne.Window {
 
 // calculateLookahead переводит число (1..10) и единицу измерения (день, неделя, месяц) в месяцы и дни.
 func calculateLookahead(countStr string, unitStr string) (int, int) {
-	// Преобразуем строку "1".."10" в целое число
 	count, err := strconv.Atoi(countStr)
 	if err != nil || count < 1 {
 		count = 1
@@ -236,9 +292,9 @@ func calculateLookahead(countStr string, unitStr string) (int, int) {
 	case "день / дней":
 		return 0, count
 	case "неделя / недель":
-		return 0, count * 7 // Каждая неделя — это 7 дней
+		return 0, count * 7
 	case "месяц / месяцев":
-		return count, 0 // Используем точный календарный сдвиг по месяцам
+		return count, 0
 	default:
 		return 1, 0
 	}
