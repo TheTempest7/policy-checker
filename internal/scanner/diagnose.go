@@ -38,6 +38,20 @@ func DiagnosePDF(path string) string {
 		dates = append(dates, m[2])
 	}
 	fmt.Fprintf(&sb, "dates found (%d): %v\n", len(dates), dates)
+	for _, kw := range []string{"траховател", "обственник", "одител"} {
+		pos := strings.Index(strings.ToLower(text), kw)
+		if pos >= 0 {
+			lo := pos - 20
+			if lo < 0 {
+				lo = 0
+			}
+			hi := pos + 160
+			if hi > len(text) {
+				hi = len(text)
+			}
+			fmt.Fprintf(&sb, "context %q: %q\n", kw, text[lo:hi])
+		}
+	}
 	for _, kw := range []string{"срок", "действия", "по"} {
 		for i, idx := 0, 0; i < 3; i++ {
 			pos := strings.Index(text[idx:], kw)
